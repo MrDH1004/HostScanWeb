@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>hostscan — 로컬 포트 대시보드</title>
+<style>
+  :root {
+    --bg:       #0b0e14;
+    --surface:  #131822;
+    --surface2: #1a2130;
+    --line:     #242d3d;
+    --line2:    #313b4f;
+    --text:     #e3e9f2;
+    --muted:    #7f8ca6;
+    --dim:      #55617a;
+    --primary:  #6a57e0;
+    --live:     #34d39a;
+    --api:      #f0a742;
+    --idle:     #5a6782;
+    --mono: "Cascadia Code", "SF Mono", Consolas, "Courier New", monospace;
+    --sans: "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background: var(--bg); color: var(--text); font-family: var(--sans);
+    font-size: 14px; line-height: 1.4;
+    background-image: radial-gradient(1200px 500px at 85% -10%, rgba(106,87,224,.12), transparent 60%);
+  }
+
+  /* ---- top bar ---- */
+  header {
+    position: sticky; top: 0; z-index: 20;
+    background: rgba(11,14,20,.85); backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line);
+  }
+  .scanline {
+    height: 2px; width: 100%;
+    background: linear-gradient(90deg, transparent, var(--primary), transparent);
+    background-size: 40% 100%; background-repeat: no-repeat;
+    opacity: 0; transition: opacity .2s;
+  }
+  .scanline.on { opacity: 1; animation: sweep 1.1s linear infinite; }
+  @keyframes sweep { 0% { background-position: -40% 0; } 100% { background-position: 140% 0; } }
+
+  .bar { display: flex; align-items: center; gap: 16px; padding: 10px 20px; flex-wrap: wrap; }
+  .brand { display: flex; align-items: baseline; gap: 8px; font-family: var(--mono); }
+  .brand .mark { font-weight: 700; font-size: 15px; letter-spacing: .5px; color: var(--text); }
+  .brand .mark b { color: var(--primary); }
+  .brand .sub { font-size: 11px; color: var(--dim); letter-spacing: .3px; }
+
+  .seg { display: inline-flex; background: var(--surface); border: 1px solid var(--line); border-radius: 9px; padding: 3px; gap: 2px; }
+  .seg button {
+    font-family: var(--sans); font-size: 12px; color: var(--muted);
+    background: transparent; border: 0; border-radius: 6px; padding: 5px 11px;
+    cursor: pointer; display: flex; align-items: center; gap: 6px; transition: color .15s, background .15s;
+  }
+  .seg button:hover { color: var(--text); }
+  .seg button.active { color: var(--text); background: var(--surface2); box-shadow: inset 0 0 0 1px var(--line2); }
+  .seg button .n { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+  .seg button.active .n { color: var(--primary); }
+
+  .right { margin-left: auto; display: flex; align-items: center; gap: 14px; }
+  .meta { font-family: var(--mono); font-size: 11px; color: var(--dim); white-space: nowrap; }
+  .switch { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); cursor: pointer; user-select: none; }
+  .switch input { position: absolute; opacity: 0; pointer-events: none; }
+  .track { width: 32px; height: 18px; border-radius: 999px; background: var(--surface2); border: 1px solid var(--line2); position: relative; transition: background .2s; }
+  .track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: var(--dim); transition: transform .2s, background .2s; }
+  .switch input:checked + .track { background: rgba(106,87,224,.25); border-color: var(--primary); }
+  .switch input:checked + .track::after { transform: translateX(14px); background: var(--primary); }
+  .refresh {
+    display: inline-flex; align-items: center; gap: 7px; font-family: var(--sans); font-size: 12px; font-weight: 600;
+    background: var(--primary); color: #fff; border: 0; border-radius: 8px; padding: 7px 13px; cursor: pointer;
+  }
+  .refresh:disabled { opacity: .55; cursor: default; }
+
+  /* ---- grid ---- */
+  main { padding: 16px 20px 40px; }
+  .grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); }
+
+  .card {
+    position: relative; display: block; text-decoration: none; color: inherit;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 11px;
+    padding: 11px 13px; overflow: hidden;
+    transition: border-color .15s, transform .08s, background .15s;
+  }
+  a.card { cursor: pointer; }
+  a.card:hover { border-color: var(--line2); background: var(--surface2); transform: translateY(-1px); }
+  a.card:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+  .card::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; }
+  .card.webview::before { background: var(--live); }
+  .card.api::before     { background: var(--api); }
+  .card.system::before, .card.tcp::before { background: var(--idle); }
+  .card.system, .card.tcp { opacity: .72; }
+
+  .row1 { display: flex; align-items: center; gap: 8px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; }
+  .card.webview .dot { background: var(--live); box-shadow: 0 0 0 0 rgba(52,211,154,.6); animation: pulse 2s infinite; }
+  .card.api .dot { background: var(--api); }
+  .card.system .dot, .card.tcp .dot { background: var(--idle); }
+  @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(52,211,154,.5); } 70% { box-shadow: 0 0 0 6px rgba(52,211,154,0); } 100% { box-shadow: 0 0 0 0 rgba(52,211,154,0); } }
+
+  .port { font-family: var(--mono); font-weight: 700; font-size: 18px; letter-spacing: .5px; font-variant-numeric: tabular-nums; }
+  .badge { margin-left: auto; font-size: 9px; font-weight: 700; letter-spacing: .6px; text-transform: uppercase; padding: 2px 6px; border-radius: 5px; font-family: var(--mono); }
+  .badge.webview { background: rgba(52,211,154,.14); color: var(--live); }
+  .badge.api     { background: rgba(240,167,66,.14); color: var(--api); }
+  .badge.system, .badge.tcp { background: rgba(90,103,130,.16); color: var(--idle); }
+  .fav { width: 15px; height: 15px; border-radius: 3px; flex: 0 0 auto; object-fit: contain; }
+
+  .title { margin-top: 7px; font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .title.empty { color: var(--dim); font-weight: 400; font-family: var(--mono); font-size: 11px; }
+
+  .cmd { margin-top: 5px; font-family: var(--mono); font-size: 10px; color: var(--muted); line-height: 1.35;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: var(--bg);
+    border: 1px solid var(--line); border-radius: 5px; padding: 3px 6px; }
+
+  .foot { margin-top: 6px; display: flex; align-items: center; gap: 6px; font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; }
+  .foot .proc { overflow: hidden; text-overflow: ellipsis; }
+  .foot .pid { font-family: var(--mono); color: var(--dim); }
+  .foot .actions { margin-left: auto; display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+  .foot .open { color: var(--primary); font-weight: 600; opacity: 0; transition: opacity .15s; }
+  a.card:hover .foot .open { opacity: 1; }
+  .killBtn {
+    position: relative; z-index: 1;
+    font-family: var(--sans); font-size: 10px; font-weight: 600; line-height: 1;
+    color: var(--muted); background: var(--bg); border: 1px solid var(--line2);
+    border-radius: 5px; padding: 3px 6px; cursor: pointer; transition: color .15s, border-color .15s, background .15s;
+  }
+  .killBtn:hover { color: #fff; background: #c0392b; border-color: #c0392b; }
+
+  .empty-state { text-align: center; color: var(--dim); padding: 70px 0; font-family: var(--mono); font-size: 13px; }
+  .spinner { display: inline-block; width: 12px; height: 12px; border: 2px solid rgba(255,255,255,.3); border-top-color: #fff; border-radius: 50%; animation: spin .7s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  @media (prefers-reduced-motion: reduce) {
+    .scanline.on, .card.webview .dot, .spinner { animation: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="scanline" id="scanline"></div>
+  <div class="bar">
+    <div class="brand">
+      <span class="mark">host<b>·</b>scan</span>
+      <span class="sub">localhost port radar</span>
+    </div>
+    <div class="seg" id="seg"></div>
+    <div class="right">
+      <span class="meta" id="meta"></span>
+      <label class="switch"><input type="checkbox" id="autoChk" /><span class="track"></span>자동</label>
+      <button class="refresh" id="reloadBtn">스캔</button>
+    </div>
+  </div>
+</header>
+<main>
+  <div class="grid" id="grid"></div>
+  <div class="empty-state" id="emptyState" style="display:none;"></div>
+</main>
+
+<script>
+const AUTO_INTERVAL = 7000;
+let currentFilter = 'webview';   // all | webview | api | system | tcp
+let lastData = null;
+let timer = null;
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s == null ? '' : s)
+  .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+
+async function scan() {
+  const btn = $('reloadBtn');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span>';
+  $('scanline').classList.add('on');
+  try {
+    const r = await fetch('/api/scan', { cache: 'no-store' });
+    const data = await r.json();
+    if (data.error) throw new Error(data.error);
+    lastData = data;
+    render();
+  } catch (e) {
+    $('meta').textContent = 'scan failed: ' + e.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '스캔';
+    $('scanline').classList.remove('on');
+  }
+}
+
+function render() {
+  if (!lastData) return;
+  const c = lastData.counts;
+  const filters = [
+    ['webview', '웹뷰', c.webview],
+    ['api', 'API', c.api],
+    ['system', '시스템', c.system],
+    ['tcp', 'TCP', c.tcp],
+    ['all', '전체', c.total],
+  ];
+  $('seg').innerHTML = filters.map(([k, label, n]) =>
+    `<button class="${currentFilter===k?'active':''}" data-f="${k}">${label}<span class="n">${n}</span></button>`
+  ).join('');
+  $('seg').querySelectorAll('button').forEach((el) => {
+    el.onclick = () => { currentFilter = el.dataset.f; render(); };
+  });
+
+  const t = new Date(lastData.scannedAt);
+  const hh = t.toLocaleTimeString('ko-KR', { hour12: false });
+  $('meta').textContent = `${hh} · ${c.total} ports · ${c.webview + c.api} http`;
+
+  let items = lastData.items;
+  if (currentFilter !== 'all') items = items.filter((x) => x.category === currentFilter);
+
+  const grid = $('grid'), empty = $('emptyState');
+  if (items.length === 0) {
+    grid.innerHTML = '';
+    empty.style.display = 'block';
+    empty.textContent = currentFilter === 'webview'
+      ? '실행 중인 웹 호스트가 없습니다'
+      : '해당 분류의 포트가 없습니다';
+    return;
+  }
+  empty.style.display = 'none';
+  grid.innerHTML = items.map(cardHtml).join('');
+}
+
+function cardHtml(x) {
+  const badgeText = { webview: '웹뷰', api: 'API', system: 'SYS', tcp: 'TCP' }[x.category];
+  const clickable = x.category === 'webview' || x.category === 'api';
+  const tag = clickable ? 'a' : 'div';
+  const attrs = clickable ? ` href="${esc(x.url)}" target="_blank" rel="noopener"` : '';
+
+  const fav = clickable
+    ? `<img class="fav" src="${esc(x.url)}/favicon.ico" onerror="this.style.display='none'" alt="" />` : '';
+  const title = x.title
+    ? `<div class="title" title="${esc(x.title)}">${esc(x.title)}</div>`
+    : `<div class="title empty">${x.status ? 'HTTP ' + x.status : 'no http'}</div>`;
+  const detail = x.cmd || x.addresses.join(', ');
+  const open = clickable ? `<span class="open">열기 ↗</span>` : '';
+  const path = x.cmd
+    ? `<div class="cmd" title="${esc(x.cmd)}">${esc(x.cmd)}</div>` : '';
+  const canKill = x.pid && x.pid !== 4;
+  const killBtn = canKill
+    ? `<button type="button" class="killBtn" title="프로세스 강제 종료" onclick="killProc(event, ${x.pid}, '${esc(x.name).replace(/'/g, "&#39;")}')">✕ 종료</button>`
+    : '';
+
+  return `<${tag} class="card ${x.category}"${attrs}>
+    <div class="row1">
+      <span class="dot"></span>
+      ${fav}
+      <span class="port">${x.port}</span>
+      <span class="badge ${x.category}">${badgeText}</span>
+    </div>
+    ${title}
+    ${path}
+    <div class="foot">
+      <span class="proc" title="${esc(detail)}">${esc(x.name)}</span>
+      <span class="pid">${x.pid}</span>
+      <span class="actions">${killBtn}${open}</span>
+    </div>
+  </${tag}>`;
+}
+
+async function killProc(ev, pid, name) {
+  ev.preventDefault();
+  ev.stopPropagation();
+  if (!confirm(`PID ${pid} (${name}) 프로세스를 강제 종료할까요?\n관련 자식 프로세스도 함께 종료됩니다.`)) return;
+  const btn = ev.currentTarget;
+  btn.disabled = true;
+  btn.textContent = '...';
+  try {
+    const r = await fetch('/api/kill', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pid }),
+    });
+    const data = await r.json();
+    if (!r.ok || data.error) throw new Error(data.error || '종료 실패');
+    scan();
+  } catch (e) {
+    alert('종료 실패: ' + e.message);
+    btn.disabled = false;
+    btn.textContent = '✕ 종료';
+  }
+}
+
+function setupAuto() {
+  if (timer) clearInterval(timer);
+  if ($('autoChk').checked) timer = setInterval(scan, AUTO_INTERVAL);
+}
+
+$('reloadBtn').onclick = scan;
+$('autoChk').onchange = setupAuto;
+scan();
+setupAuto();
+</script>
+</body>
+</html>

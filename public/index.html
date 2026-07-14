@@ -161,6 +161,8 @@
 
 <script>
 const AUTO_INTERVAL = 7000;
+const CACHE_KEY = 'hostscan:lastScan';
+const RANK = { webview: 0, api: 1, system: 2, tcp: 3 };
 let currentFilter = 'webview';   // all | webview | api | system | tcp
 let lastData = null;
 let timer = null;
@@ -169,23 +171,93 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
   .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 
-async function scan() {
+// ---- 캐시 (localStorage: 브라우저 재시작에도 유지) ----
+function loadCache() {
+  try { return JSON.parse(localStorage.getItem(CACHE_KEY)); } catch { return null; }
+}
+function saveCache(d) {
+  try { localStorage.setItem(CACHE_KEY, JSON.stringify(d)); } catch {}
+}
+
+function setScanning(on) {
   const btn = $('reloadBtn');
-  btn.disabled = true;
-  btn.innerHTML = '<span class="spinner"></span>';
-  $('scanline').classList.add('on');
+  btn.disabled = on;
+  btn.innerHTML = on ? '<span class="spinner"></span>' : '스캔';
+  $('scanline').classList.toggle('on', on);
+}
+
+// counts 재계산 / 정렬 (서버 로직 미러)
+function recount() {
+  const items = lastData.items;
+  lastData.counts = {
+    webview: items.filter((x) => x.category === 'webview').length,
+    api: items.filter((x) => x.category === 'api').length,
+    system: items.filter((x) => x.category === 'system').length,
+    tcp: items.filter((x) => x.category === 'tcp').length,
+    total: items.length,
+  };
+}
+function sortClient(items) {
+  return items.sort((a, b) => (RANK[a.category] - RANK[b.category]) || (a.port - b.port));
+}
+
+// ---- 3단계 새로고침: 캐시 즉시 렌더 → 빠른 프로빙 → 전체 스캔 ----
+async function refresh() {
+  const cached = loadCache();
+  const hasCache = cached && Array.isArray(cached.items) && cached.items.length > 0;
+
+  setScanning(true);
+  // 0단계: 캐시된 이전 결과를 즉시 렌더 (있으면)
+  if (hasCache) {
+    lastData = cached;
+    lastData.partial = true;   // 아직 갱신 전
+    render();
+    // 1단계: 이전에 응답했던 포트(webview·api)만 빠르게 재프로빙
+    await runFast(cached);
+  }
+  // 2단계: 전체 스캔으로 신규/종료 포트까지 확정
+  await runFull();
+}
+
+// 1단계: 알려진 응답 포트만 재프로빙 후 병합
+async function runFast(cached) {
+  const known = cached.items
+    .filter((x) => x.category === 'webview' || x.category === 'api')
+    .map((x) => ({ port: x.port, addresses: x.addresses, pid: x.pid, name: x.name, cmd: x.cmd }));
+  if (known.length === 0) return;
+  try {
+    const r = await fetch('/api/scan/fast', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ports: known }),
+    });
+    const data = await r.json();
+    if (data.error || !Array.isArray(data.items)) return;
+    // 갱신된 포트만 lastData 에 병합 (tcp/system 은 캐시값 유지)
+    if (!lastData) return;
+    const byPort = new Map(lastData.items.map((x) => [x.port, x]));
+    for (const it of data.items) byPort.set(it.port, it);
+    lastData.items = sortClient([...byPort.values()]);
+    lastData.partial = true;
+    recount();
+    render();
+  } catch { /* 전체 스캔이 곧 뒤따르므로 무시 */ }
+}
+
+// 2단계: 전체 스캔 (권위 있는 결과 + 캐시 저장)
+async function runFull() {
+  setScanning(true);
   try {
     const r = await fetch('/api/scan', { cache: 'no-store' });
     const data = await r.json();
     if (data.error) throw new Error(data.error);
-    lastData = data;
+    lastData = data;          // partial 없음 = 확정
+    saveCache(data);
     render();
   } catch (e) {
     $('meta').textContent = 'scan failed: ' + e.message;
   } finally {
-    btn.disabled = false;
-    btn.textContent = '스캔';
-    $('scanline').classList.remove('on');
+    setScanning(false);
   }
 }
 
@@ -208,7 +280,9 @@ function render() {
 
   const t = new Date(lastData.scannedAt);
   const hh = t.toLocaleTimeString('ko-KR', { hour12: false });
-  $('meta').textContent = `${hh} · ${c.total} ports · ${c.webview + c.api} http`;
+  let metaStr = `${hh} · ${c.total} ports · ${c.webview + c.api} http`;
+  if (lastData.partial) metaStr += ' · 갱신중…';
+  $('meta').textContent = metaStr;
 
   let items = lastData.items;
   if (currentFilter !== 'all') items = items.filter((x) => x.category === currentFilter);
@@ -278,7 +352,7 @@ async function killProc(ev, pid, name) {
     });
     const data = await r.json();
     if (!r.ok || data.error) throw new Error(data.error || '종료 실패');
-    scan();
+    runFull();
   } catch (e) {
     alert('종료 실패: ' + e.message);
     btn.disabled = false;
@@ -288,12 +362,13 @@ async function killProc(ev, pid, name) {
 
 function setupAuto() {
   if (timer) clearInterval(timer);
-  if ($('autoChk').checked) timer = setInterval(scan, AUTO_INTERVAL);
+  // 자동 갱신은 이미 화면이 채워진 상태이므로 전체 스캔만 조용히 반복
+  if ($('autoChk').checked) timer = setInterval(runFull, AUTO_INTERVAL);
 }
 
-$('reloadBtn').onclick = scan;
+$('reloadBtn').onclick = refresh;
 $('autoChk').onchange = setupAuto;
-scan();
+refresh();
 setupAuto();
 </script>
 </body>

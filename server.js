@@ -11,6 +11,8 @@ const PROBE_TIMEOUT = 1500;   // 각 포트 HTTP 프로빙 타임아웃(ms)
 const PROBE_CONCURRENCY = 24; // 동시 프로빙 수
 const SCAN_SCRIPT = path.join(__dirname, 'scan.ps1');
 
+let lastScan = null; // 마지막 전체 스캔 결과 (서버 측 캐시)
+
 // ---- 1) PowerShell 로 리스닝 포트 목록 수집 --------------------------------
 function scanPorts() {
   return new Promise((resolve, reject) => {
@@ -125,28 +127,31 @@ function classify(probe, portInfo) {
 }
 
 // ---- 5) 스캔 + 프로빙 통합 ------------------------------------------------
-async function fullScan() {
-  const ports = await scanPorts();
-  const probes = await probeAll(ports);
-  const items = ports.map((p, i) => {
-    const probe = probes[i];
-    return {
-      port: p.port,
-      pid: p.pid,
-      name: p.name,
-      cmd: p.cmd || null,
-      addresses: p.addresses || [],
-      category: classify(probe, p),
-      status: probe ? probe.status : null,
-      contentType: probe ? probe.contentType : null,
-      server: probe ? probe.server : null,
-      title: probe ? probe.title : null,
-      url: 'http://localhost:' + p.port,
-    };
-  });
-  // 정렬: webview -> api -> system -> tcp, 그다음 포트 오름차순
+// 프로빙 결과 1건을 카드 아이템으로 변환
+function buildItem(p, probe) {
+  return {
+    port: p.port,
+    pid: p.pid,
+    name: p.name,
+    cmd: p.cmd || null,
+    addresses: p.addresses || [],
+    category: classify(probe, p),
+    status: probe ? probe.status : null,
+    contentType: probe ? probe.contentType : null,
+    server: probe ? probe.server : null,
+    title: probe ? probe.title : null,
+    url: 'http://localhost:' + p.port,
+  };
+}
+
+// 정렬: webview -> api -> system -> tcp, 그다음 포트 오름차순
+function sortItems(items) {
   const rank = { webview: 0, api: 1, system: 2, tcp: 3 };
   items.sort((a, b) => (rank[a.category] - rank[b.category]) || (a.port - b.port));
+  return items;
+}
+
+function summarize(items) {
   return {
     scannedAt: new Date().toISOString(),
     counts: {
@@ -158,6 +163,28 @@ async function fullScan() {
     },
     items,
   };
+}
+
+// 전체 스캔: PowerShell 포트 열거 → 전 포트 프로빙 (느림, 신규/종료 포트까지 확정)
+async function fullScan() {
+  const ports = await scanPorts();
+  const probes = await probeAll(ports);
+  const items = sortItems(ports.map((p, i) => buildItem(p, probes[i])));
+  const data = summarize(items);
+  lastScan = data; // 서버 측 캐시 갱신
+  return data;
+}
+
+// 빠른 스캔: 클라이언트가 넘긴 알려진 포트 목록만 재프로빙 (PowerShell 열거 생략 → 빠름)
+// pid/name/cmd/addresses 는 클라이언트 캐시 값을 재사용한다.
+async function fastScan(portInfos) {
+  const ports = (portInfos || []).filter(
+    (p) => p && Number.isInteger(p.port) && p.port > 0 && p.port <= 65535
+  );
+  if (ports.length === 0) return { ...summarize([]), partial: true };
+  const probes = await probeAll(ports);
+  const items = sortItems(ports.map((p, i) => buildItem(p, probes[i])));
+  return { ...summarize(items), partial: true };
 }
 
 // ---- 6) 프로세스 강제 종료 -------------------------------------------------
@@ -196,6 +223,19 @@ const server = http.createServer(async (req, res) => {
   if (req.url === '/api/scan') {
     try {
       const data = await fullScan();
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8',
+                           'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(data));
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+  if (req.url === '/api/scan/fast' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const data = await fastScan(Array.isArray(body.ports) ? body.ports : []);
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8',
                            'Cache-Control': 'no-store' });
       res.end(JSON.stringify(data));
